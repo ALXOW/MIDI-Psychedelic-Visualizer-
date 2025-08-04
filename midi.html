@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MIDI Psychedelic Visualizer</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #000;
+            color: #fff;
+            font-family: 'Inter', sans-serif;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            text-align: center;
+        }
+        canvas {
+            display: block;
+            position: absolute;
+            top: 0;
+            left: 0;
+            z-index: -1;
+        }
+        #info {
+            padding: 1em 2em 2em 2em;
+            background: rgba(0,0,0,0.75);
+            border-radius: 10px;
+            max-width: 90%;
+            max-height: 90vh;
+            overflow-y: auto;
+        }
+        select, button {
+            margin-top: 1em;
+            padding: 8px;
+            border-radius: 5px;
+            border: 1px solid #555;
+            background: #333;
+            color: #fff;
+            cursor: pointer;
+        }
+        #toggle-settings {
+            background: #4CAF50;
+            border: none;
+        }
+        .learn-btn {
+            padding: 5px 10px;
+            margin-left: 10px;
+            background: #007BFF;
+            border: none;
+        }
+        .learn-btn.learning {
+            background: #FFC107;
+            color: #000;
+        }
+        #settings-panel {
+            margin-top: 1.5em;
+            padding-top: 1em;
+            border-top: 1px solid #444;
+            text-align: left;
+            display: none; /* Initially hidden */
+        }
+        .setting-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 0.5em;
+        }
+        .setting-row label {
+            margin-right: 1em;
+            flex-shrink: 0;
+        }
+        .setting-controls {
+            display: flex;
+            align-items: center;
+        }
+    </style>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;700&display=swap">
+</head>
+<body>
+
+    <div id="info">
+        <h1>MIDI Psychedelic Visualizer</h1>
+        <p>Connect your MIDI controller and select it below.</p>
+        <select id="midi-devices"></select>
+        <p id="status">Waiting for MIDI access...</p>
+        <button id="toggle-settings">Show Knob Assignments</button>
+        <div id="settings-panel">
+            <!-- Settings will be generated here by JS -->
+        </div>
+    </div>
+
+    <canvas id="visuals"></canvas>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+    <script>
+        // --- three.js setup ---
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('visuals') });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        camera.position.z = 1;
+
+        // --- UNIFORMS & PARAMETERS ---
+        const uniforms = {
+            u_time: { type: 'f', value: 1.0 },
+            u_resolution: { type: 'v2', value: new THREE.Vector2() },
+            u_flash: { type: 'f', value: 0.0 },
+            u_random_seed: { type: 'f', value: Math.random() },
+            // Visual parameters that can be mapped to knobs
+            u_param1: { type: 'f', value: 0.5 }, // Red Channel
+            u_param2: { type: 'f', value: 0.5 }, // Green Channel
+            u_param3: { type: 'f', value: 0.5 }, // Blue Channel
+            u_param4: { type: 'f', value: 0.5 }, // Warp
+            u_param5: { type: 'f', value: 8.0 }, // Complexity 1
+            u_param6: { type: 'f', value: 4.0 }, // Complexity 2
+            u_param7: { type: 'f', value: 0.05 },// Animation Speed
+            u_param8: { type: 'f', value: 0.5 }  // Movement Amount
+        };
+        
+        const visualParams = [
+            { key: 'u_param1', label: 'Red Channel', isColor: true },
+            { key: 'u_param2', label: 'Green Channel', isColor: true },
+            { key: 'u_param3', label: 'Blue Channel', isColor: true },
+            { key: 'u_param4', label: 'Warp', isColor: false },
+            { key: 'u_param5', label: 'Complexity 1', isColor: false, scale: 16.0 },
+            { key: 'u_param6', label: 'Complexity 2', isColor: false, scale: 8.0 },
+            { key: 'u_param7', label: 'Anim Speed', isColor: false, scale: 0.2 },
+            { key: 'u_param8', label: 'Movement', isColor: false }
+        ];
+
+        // --- MIDI KNOB DEFINITIONS ---
+        const mpkMiniKnobs = [
+            { name: 'K1', cc: 74 }, { name: 'K2', cc: 71 },
+            { name: 'K3', cc: 7 },  { name: 'K4', cc: 10 },
+            { name: 'K5', cc: 75 }, { name: 'K6', cc: 76 },
+            { name: 'K7', cc: 93 }, { name: 'K8', cc: 91 }
+        ];
+
+        let knobMapping = {};
+        let learningParamKey = null; // State for learn mode
+
+        // --- SHADER ---
+        const geometry = new THREE.PlaneGeometry(2, 2);
+        const material = new THREE.ShaderMaterial({
+            uniforms: uniforms,
+            vertexShader: `void main() { gl_Position = vec4(position, 1.0); }`,
+            fragmentShader: `
+                uniform vec2 u_resolution;
+                uniform float u_time;
+                uniform float u_param1, u_param2, u_param3, u_param4, u_param5, u_param6, u_param8;
+                uniform float u_flash, u_random_seed;
+
+                void main() {
+                    vec2 st = gl_FragCoord.xy/u_resolution.xy;
+                    st.x *= u_resolution.x/u_resolution.y;
+                    vec3 color = vec3(0.0);
+                    float d = 0.0;
+                    st = st * 2.0 - 1.0;
+                    float time = u_time + u_random_seed * 20.0; 
+                    st.x += sin(time) * u_param8;
+                    st.y += cos(time) * u_param8;
+                    d = length(st);
+                    d = sin(d * u_param5 + time);
+                    d = abs(d);
+                    d = 0.02 / d;
+                    color.r = d * u_param1;
+                    color.g = d * u_param2;
+                    color.b = d * u_param3;
+                    
+                    vec2 st2 = gl_FragCoord.xy/u_resolution.xy;
+                    st2.x *= u_resolution.x/u_resolution.y;
+                    vec3 color2 = vec3(0.0);
+                    float d2 = 0.0;
+                    st2 = st2 * 2.0 - 1.0;
+                    st2.x -= sin(time*0.5) * u_param4;
+                    st2.y -= cos(time*0.5) * u_param4;
+                    d2 = length(st2);
+                    d2 = sin(d2 * u_param6 + time);
+                    d2 = abs(d2);
+                    d2 = 0.01 / d2;
+                    color2.r = d2 * u_param3;
+                    color2.g = d2 * u_param1;
+                    color2.b = d2 * u_param2;
+
+                    vec3 final_color = color + color2;
+                    gl_FragColor = vec4(final_color + u_flash, 1.0);
+                }
+            `
+        });
+        const mesh = new THREE.Mesh(geometry, material);
+        scene.add(mesh);
+
+        // --- ANIMATION & RESIZE ---
+        function animate() {
+            requestAnimationFrame(animate);
+            uniforms.u_time.value += uniforms.u_param7.value;
+            uniforms.u_flash.value *= 0.95;
+            renderer.render(scene, camera);
+        }
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            uniforms.u_resolution.value.set(renderer.domElement.width, renderer.domElement.height);
+        });
+        uniforms.u_resolution.value.set(renderer.domElement.width, renderer.domElement.height);
+
+        // --- UI & SETTINGS PANEL ---
+        const settingsPanel = document.getElementById('settings-panel');
+        const toggleBtn = document.getElementById('toggle-settings');
+
+        toggleBtn.addEventListener('click', () => {
+            const isHidden = settingsPanel.style.display === 'none';
+            settingsPanel.style.display = isHidden ? 'block' : 'none';
+            toggleBtn.textContent = isHidden ? 'Hide Knob Assignments' : 'Show Knob Assignments';
+        });
+
+        function buildSettingsPanel() {
+            visualParams.forEach((param, index) => {
+                const row = document.createElement('div');
+                row.className = 'setting-row';
+                
+                const label = document.createElement('label');
+                label.textContent = param.label;
+                row.appendChild(label);
+
+                const controlsDiv = document.createElement('div');
+                controlsDiv.className = 'setting-controls';
+
+                const select = document.createElement('select');
+                select.dataset.paramKey = param.key;
+                mpkMiniKnobs.forEach(knob => {
+                    const option = document.createElement('option');
+                    option.value = knob.cc;
+                    option.textContent = knob.name;
+                    select.appendChild(option);
+                });
+                
+                select.value = mpkMiniKnobs[index % mpkMiniKnobs.length].cc;
+                controlsDiv.appendChild(select);
+
+                const learnBtn = document.createElement('button');
+                learnBtn.textContent = 'Learn';
+                learnBtn.className = 'learn-btn';
+                learnBtn.dataset.paramKey = param.key;
+                learnBtn.addEventListener('click', () => startLearning(param.key, learnBtn));
+                controlsDiv.appendChild(learnBtn);
+
+                row.appendChild(controlsDiv);
+                settingsPanel.appendChild(row);
+
+                select.addEventListener('change', updateKnobMapping);
+            });
+            updateKnobMapping();
+        }
+
+        function startLearning(paramKey, clickedBtn) {
+            // Reset any other learning buttons
+            document.querySelectorAll('.learn-btn').forEach(btn => {
+                btn.classList.remove('learning');
+                btn.textContent = 'Learn';
+            });
+            
+            learningParamKey = paramKey;
+            clickedBtn.classList.add('learning');
+            clickedBtn.textContent = 'Listening...';
+        }
+
+        function stopLearning() {
+            learningParamKey = null;
+            document.querySelectorAll('.learn-btn').forEach(btn => {
+                btn.classList.remove('learning');
+                btn.textContent = 'Learn';
+            });
+        }
+
+        function updateKnobMapping() {
+            knobMapping = {};
+            const selects = settingsPanel.querySelectorAll('select');
+            selects.forEach(select => {
+                const cc = select.value;
+                const paramKey = select.dataset.paramKey;
+                const paramInfo = visualParams.find(p => p.key === paramKey);
+                knobMapping[cc] = {
+                    key: paramKey,
+                    scale: paramInfo.scale || 1.0
+                };
+            });
+        }
+
+        // --- MIDI LOGIC ---
+        const statusEl = document.getElementById('status');
+        const devicesEl = document.getElementById('midi-devices');
+
+        if (navigator.requestMIDIAccess) {
+            navigator.requestMIDIAccess().then(onMIDISuccess, onMIDIFailure);
+        } else {
+            statusEl.textContent = 'Web MIDI API is not supported.';
+        }
+
+        function onMIDISuccess(midiAccess) {
+            statusEl.textContent = 'MIDI OK. Select device.';
+            const inputs = midiAccess.inputs.values();
+            for (let input = inputs.next(); input && !input.done; input = inputs.next()) {
+                const option = document.createElement('option');
+                option.value = input.value.id;
+                option.textContent = input.value.name;
+                devicesEl.appendChild(option);
+            }
+            if (devicesEl.options.length > 0) {
+                 attachMIDIListener(midiAccess, devicesEl.options[0].value);
+            }
+            devicesEl.addEventListener('change', (e) => attachMIDIListener(midiAccess, e.target.value));
+        }
+
+        function attachMIDIListener(midiAccess, deviceId) {
+            midiAccess.inputs.forEach(input => input.onmidimessage = null);
+            const selectedDevice = midiAccess.inputs.get(deviceId);
+            selectedDevice.onmidimessage = onMIDIMessage;
+            statusEl.textContent = `Listening to ${selectedDevice.name}`;
+        }
+
+        function onMIDIFailure() {
+            statusEl.textContent = 'Could not access MIDI devices.';
+        }
+
+        function onMIDIMessage(message) {
+            const [command, control, value] = message.data;
+            
+            if (command === 144 && value > 0) { // Note on
+                uniforms.u_flash.value = 1.0;
+                uniforms.u_random_seed.value = Math.random();
+            }
+
+            if (command === 176) { // Control Change
+                if (learningParamKey) {
+                    const selectToUpdate = document.querySelector(`select[data-param-key="${learningParamKey}"]`);
+                    // Check if the received CC is a valid knob
+                    const isKnownKnob = mpkMiniKnobs.some(k => k.cc === control);
+                    if (selectToUpdate && isKnownKnob) {
+                        selectToUpdate.value = control;
+                        updateKnobMapping(); // Re-generate the map with the new assignment
+                    }
+                    stopLearning(); // Exit learn mode after one assignment
+                    return; // Don't process the value on this turn
+                }
+
+                const mapping = knobMapping[control];
+                if (mapping) {
+                    uniforms[mapping.key].value = (value / 127.0) * mapping.scale;
+                }
+            }
+        }
+        
+        // --- INITIALIZATION ---
+        buildSettingsPanel();
+        animate();
+    </script>
+</body>
+</html>
